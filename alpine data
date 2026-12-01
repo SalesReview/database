@@ -1,108 +1,135 @@
 -- ============================================================
 -- SRM DOORS — COMPLETE DATABASE SETUP
 -- Project: wahxxiwtutjwxtedcedb
--- Run this in Supabase → SQL Editor → New Query → Run
--- Safe to re-run (uses IF NOT EXISTS / idempotent patterns)
+-- Safe to re-run (uses IF NOT EXISTS / DROP POLICY IF EXISTS)
 -- ============================================================
 
--- ------------------------------------------------------------
+-- ============================================================
 -- 1. CLIENTS TABLE
--- ------------------------------------------------------------
+-- ============================================================
 CREATE TABLE IF NOT EXISTS public.clients (
-  id                 uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  created_at         timestamptz DEFAULT now(),
-  updated_at         timestamptz DEFAULT now(),
+  id                          uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  created_at                  timestamptz DEFAULT now(),
+  updated_at                  timestamptz DEFAULT now(),
 
   -- Lead / contact
-  company            text,
-  contact            text,
-  phone              text,
-  email              text,
-  other_contact      text,
+  company                     text,
+  contact                     text,
+  phone                       text,
+  email                       text,
+  other_contact               text,
 
   -- Client details
-  client_name        text,
-  client_location    text,
-  client_address     text,
+  client_name                 text,
+  client_location             text,
+  client_address              text,
 
   -- Project details
-  project_id         text,
-  project_name       text,
-  project_location   text,
-  project_address    text,
-  builder_name       text,
-  architect          text,
+  project_id                  text,
+  project_name                text,
+  project_location            text,
+  project_address             text,
+  builder_name                text,
+  architect                   text,
 
-  -- Door quantities
-  main_door_qty      integer DEFAULT 0,
-  bedroom_door_qty   integer DEFAULT 0,
-  toilet_door_qty    integer DEFAULT 0,
+  -- Door quantities & commercial rate
+  main_door_qty               integer DEFAULT 0,
+  bedroom_door_qty            integer DEFAULT 0,
+  toilet_door_qty             integer DEFAULT 0,
+  bottom_rate                 numeric(12, 2),
+  bottom_rate_edits_used      integer DEFAULT 0,
+  bottom_rate_edit_allowance  integer DEFAULT 1,
+  bottom_rate_edit_requested  boolean DEFAULT false,
 
   -- Pipeline
-  done_stage         text,
-  todo_stage         text,
-  followup_date      date,
-  remark             text,
-  remark_log         jsonb DEFAULT '[]'::jsonb,
-  notes              text,
+  done_stage                  text,
+  todo_stage                  text,
+  followup_date               date,
+  remark                      text,
+  remark_log                  jsonb DEFAULT '[]'::jsonb,
+  notes                       text,
 
   -- Approval / ownership
-  approved           boolean DEFAULT false,
-  approved_at        timestamptz,
-  approved_by        text,
-  assigned_to        text,
-  created_by         text,
-  copied_from        uuid,
+  approved                    boolean DEFAULT false,
+  approved_at                 timestamptz,
+  approved_by                 text,
+  assigned_to                 text,
+  created_by                  text,
+  copied_from                 uuid,
 
-  -- NEW: hide-from-user list for "Not Approved" button
-  hidden_for         jsonb DEFAULT '[]'::jsonb
+  -- Hide-from-user list ("Not Approved" button)
+  hidden_for                  jsonb DEFAULT '[]'::jsonb
 );
 
--- If table already existed before this script, add any missing columns safely:
-ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS updated_at      timestamptz DEFAULT now();
-ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS hidden_for      jsonb DEFAULT '[]'::jsonb;
-ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS remark_log      jsonb DEFAULT '[]'::jsonb;
-ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS approved        boolean DEFAULT false;
-ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS approved_at     timestamptz;
-ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS approved_by     text;
-ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS assigned_to     text;
-ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS created_by      text;
-ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS copied_from     uuid;
-ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS done_stage      text;
-ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS todo_stage      text;
-ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS followup_date   date;
-ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS remark          text;
-ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS notes           text;
-ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS main_door_qty    integer DEFAULT 0;
-ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS bedroom_door_qty integer DEFAULT 0;
-ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS toilet_door_qty  integer DEFAULT 0;
+-- Add any columns that may be missing from an older version of the table
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS updated_at                  timestamptz DEFAULT now();
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS hidden_for                  jsonb DEFAULT '[]'::jsonb;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS remark_log                  jsonb DEFAULT '[]'::jsonb;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS approved                    boolean DEFAULT false;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS approved_at                 timestamptz;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS approved_by                 text;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS assigned_to                 text;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS created_by                  text;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS copied_from                 uuid;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS done_stage                  text;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS todo_stage                  text;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS followup_date               date;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS remark                      text;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS notes                       text;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS other_contact               text;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS client_name                 text;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS client_location             text;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS client_address              text;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS project_id                  text;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS project_name                text;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS project_location            text;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS project_address             text;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS builder_name                text;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS architect                   text;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS main_door_qty               integer DEFAULT 0;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS bedroom_door_qty            integer DEFAULT 0;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS toilet_door_qty             integer DEFAULT 0;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS bottom_rate                 numeric(12, 2);
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS bottom_rate_edits_used      integer DEFAULT 0;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS bottom_rate_edit_allowance  integer DEFAULT 1;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS bottom_rate_edit_requested  boolean DEFAULT false;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS company                     text;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS contact                     text;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS phone                       text;
+ALTER TABLE public.clients ADD COLUMN IF NOT EXISTS email                       text;
 
--- Backfill existing rows so nothing is NULL
-UPDATE public.clients SET hidden_for = '[]'::jsonb WHERE hidden_for IS NULL;
-UPDATE public.clients SET remark_log = '[]'::jsonb WHERE remark_log IS NULL;
-UPDATE public.clients SET approved   = false      WHERE approved IS NULL;
+-- Backfill for existing rows
+UPDATE public.clients SET hidden_for                 = '[]'::jsonb WHERE hidden_for                 IS NULL;
+UPDATE public.clients SET remark_log                 = '[]'::jsonb WHERE remark_log                 IS NULL;
+UPDATE public.clients SET approved                   = false       WHERE approved                   IS NULL;
+UPDATE public.clients SET main_door_qty              = 0           WHERE main_door_qty              IS NULL;
+UPDATE public.clients SET bedroom_door_qty           = 0           WHERE bedroom_door_qty           IS NULL;
+UPDATE public.clients SET toilet_door_qty            = 0           WHERE toilet_door_qty            IS NULL;
+UPDATE public.clients SET bottom_rate_edits_used     = 0           WHERE bottom_rate_edits_used     IS NULL;
+UPDATE public.clients SET bottom_rate_edit_allowance = 1           WHERE bottom_rate_edit_allowance IS NULL;
+UPDATE public.clients SET bottom_rate_edit_requested = false       WHERE bottom_rate_edit_requested IS NULL;
+UPDATE public.clients SET updated_at                 = created_at  WHERE updated_at                 IS NULL;
 
--- Helpful indexes for the app's queries
+-- Helpful indexes
 CREATE INDEX IF NOT EXISTS idx_clients_created_at   ON public.clients (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_clients_assigned_to  ON public.clients (assigned_to);
 CREATE INDEX IF NOT EXISTS idx_clients_approved     ON public.clients (approved);
 
 
--- ------------------------------------------------------------
+-- ============================================================
 -- 2. STAGE_MAP TABLE (pipeline stages + WA/Email templates)
--- ------------------------------------------------------------
+-- ============================================================
 CREATE TABLE IF NOT EXISTS public.stage_map (
   id              uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   stage           text NOT NULL,
   todo            text NOT NULL,
-  grp             text NOT NULL DEFAULT 'active',   -- 'active' | 'dead'
+  grp             text NOT NULL DEFAULT 'active',
   sort_order      integer DEFAULT 0,
   wa_template     text,
   email_template  text,
   created_at      timestamptz DEFAULT now()
 );
 
--- If the table existed before without templates, add them:
 ALTER TABLE public.stage_map ADD COLUMN IF NOT EXISTS wa_template     text;
 ALTER TABLE public.stage_map ADD COLUMN IF NOT EXISTS email_template  text;
 ALTER TABLE public.stage_map ADD COLUMN IF NOT EXISTS grp             text DEFAULT 'active';
@@ -112,13 +139,13 @@ ALTER TABLE public.stage_map ADD COLUMN IF NOT EXISTS created_at      timestampt
 CREATE INDEX IF NOT EXISTS idx_stage_map_sort ON public.stage_map (sort_order);
 
 
--- ------------------------------------------------------------
+-- ============================================================
 -- 3. PROFILES TABLE (role lookup per auth user)
--- ------------------------------------------------------------
+-- ============================================================
 CREATE TABLE IF NOT EXISTS public.profiles (
   id          uuid PRIMARY KEY REFERENCES auth.users(id) ON DELETE CASCADE,
   email       text,
-  role        text DEFAULT 'salesperson',   -- 'admin' | 'salesperson'
+  role        text DEFAULT 'salesperson',
   created_at  timestamptz DEFAULT now()
 );
 
@@ -127,9 +154,9 @@ ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS role        text DEFAULT 's
 ALTER TABLE public.profiles ADD COLUMN IF NOT EXISTS created_at  timestamptz DEFAULT now();
 
 
--- ------------------------------------------------------------
--- 4. AUTO-CREATE PROFILE ON NEW USER SIGNUP
--- ------------------------------------------------------------
+-- ============================================================
+-- 4. AUTO-CREATE PROFILE ON NEW SIGNUP
+-- ============================================================
 CREATE OR REPLACE FUNCTION public.handle_new_user()
 RETURNS trigger
 LANGUAGE plpgsql
@@ -141,10 +168,8 @@ BEGIN
   VALUES (
     NEW.id,
     NEW.email,
-    CASE
-      WHEN lower(NEW.email) = 'salesreviewmanagement@gmail.com' THEN 'admin'
-      ELSE 'salesperson'
-    END
+    CASE WHEN lower(NEW.email) = 'salesreviewmanagement@gmail.com'
+         THEN 'admin' ELSE 'salesperson' END
   )
   ON CONFLICT (id) DO NOTHING;
   RETURN NEW;
@@ -157,50 +182,84 @@ CREATE TRIGGER on_auth_user_created
   FOR EACH ROW EXECUTE FUNCTION public.handle_new_user();
 
 
--- ------------------------------------------------------------
--- 5. ROW LEVEL SECURITY (RLS)
--- ------------------------------------------------------------
--- Enable RLS (idempotent)
+-- ============================================================
+-- 5. BACKFILL profiles FROM EXISTING AUTH USERS
+--    (fixes the "Owner dropdown is empty" issue)
+-- ============================================================
+INSERT INTO public.profiles (id, email, role)
+SELECT
+  u.id,
+  u.email,
+  CASE WHEN lower(u.email) = 'salesreviewmanagement@gmail.com'
+       THEN 'admin' ELSE 'salesperson' END
+FROM auth.users u
+LEFT JOIN public.profiles p ON p.id = u.id
+WHERE p.id IS NULL
+  AND u.email IS NOT NULL;
+
+
+-- ============================================================
+-- 6. HELPER RPC — list every auth user's email + role
+--    Used by the Owner dropdown & Reassign modal so they never
+--    go empty even if the profiles table is out of sync.
+-- ============================================================
+CREATE OR REPLACE FUNCTION public.list_known_users()
+RETURNS TABLE(email text, role text)
+LANGUAGE sql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT
+    lower(u.email)::text AS email,
+    CASE WHEN lower(u.email) = 'salesreviewmanagement@gmail.com'
+         THEN 'admin' ELSE 'salesperson' END AS role
+  FROM auth.users u
+  WHERE u.email IS NOT NULL
+  ORDER BY u.email;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.list_known_users() TO authenticated;
+
+
+-- ============================================================
+-- 7. ROW LEVEL SECURITY
+-- ============================================================
 ALTER TABLE public.clients   ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.stage_map ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.profiles  ENABLE ROW LEVEL SECURITY;
 
 -- Drop policies first so re-runs don't error
-DROP POLICY IF EXISTS "clients_select_all_authed" ON public.clients;
-DROP POLICY IF EXISTS "clients_insert_authed"     ON public.clients;
-DROP POLICY IF EXISTS "clients_update_authed"     ON public.clients;
-DROP POLICY IF EXISTS "clients_delete_admin"      ON public.clients;
+DROP POLICY IF EXISTS "clients_select_all_authed"   ON public.clients;
+DROP POLICY IF EXISTS "clients_insert_authed"       ON public.clients;
+DROP POLICY IF EXISTS "clients_update_authed"       ON public.clients;
+DROP POLICY IF EXISTS "clients_delete_admin"        ON public.clients;
 
-DROP POLICY IF EXISTS "stage_map_select_authed"   ON public.stage_map;
-DROP POLICY IF EXISTS "stage_map_insert_authed"   ON public.stage_map;
-DROP POLICY IF EXISTS "stage_map_update_authed"   ON public.stage_map;
-DROP POLICY IF EXISTS "stage_map_delete_authed"   ON public.stage_map;
+DROP POLICY IF EXISTS "stage_map_select_authed"     ON public.stage_map;
+DROP POLICY IF EXISTS "stage_map_insert_authed"     ON public.stage_map;
+DROP POLICY IF EXISTS "stage_map_update_authed"     ON public.stage_map;
+DROP POLICY IF EXISTS "stage_map_delete_authed"     ON public.stage_map;
 
-DROP POLICY IF EXISTS "profiles_select_own"       ON public.profiles;
-DROP POLICY IF EXISTS "profiles_update_own"       ON public.profiles;
+DROP POLICY IF EXISTS "profiles_select_own"         ON public.profiles;
+DROP POLICY IF EXISTS "profiles_select_all_authed"  ON public.profiles;
+DROP POLICY IF EXISTS "profiles_update_own"         ON public.profiles;
 
 -- ----- clients -----
--- Any authenticated user can read clients (the app filters visibility client-side)
 CREATE POLICY "clients_select_all_authed"
   ON public.clients FOR SELECT
   TO authenticated
   USING (true);
 
--- Any authenticated user can insert a client row
 CREATE POLICY "clients_insert_authed"
   ON public.clients FOR INSERT
   TO authenticated
   WITH CHECK (true);
 
--- Any authenticated user can update (needed for: Approve, Not Approved,
--- editing own rows, remark logs, etc.)
 CREATE POLICY "clients_update_authed"
   ON public.clients FOR UPDATE
   TO authenticated
   USING (true)
   WITH CHECK (true);
 
--- Only admin email can delete
 CREATE POLICY "clients_delete_admin"
   ON public.clients FOR DELETE
   TO authenticated
@@ -229,11 +288,11 @@ CREATE POLICY "stage_map_delete_authed"
   USING (true);
 
 -- ----- profiles -----
--- Users can read their own profile row
-CREATE POLICY "profiles_select_own"
+-- Any authenticated user can read profiles (dropdowns need it)
+CREATE POLICY "profiles_select_all_authed"
   ON public.profiles FOR SELECT
   TO authenticated
-  USING (auth.uid() = id);
+  USING (true);
 
 CREATE POLICY "profiles_update_own"
   ON public.profiles FOR UPDATE
@@ -242,39 +301,44 @@ CREATE POLICY "profiles_update_own"
   WITH CHECK (auth.uid() = id);
 
 
--- ------------------------------------------------------------
--- 6. SEED DEFAULT STAGES (only if table is empty)
--- ------------------------------------------------------------
+-- ============================================================
+-- 8. SEED DEFAULT STAGES (only if stage_map is empty)
+-- ============================================================
 INSERT INTO public.stage_map (stage, todo, grp, sort_order, wa_template, email_template)
 SELECT * FROM (VALUES
-  ('New Lead',          'Initial call / WhatsApp intro',      'active', 1, NULL, NULL),
-  ('Qualified',         'Site visit / measurement',           'active', 2, NULL, NULL),
-  ('Quotation Sent',    'Follow-up on quotation',             'active', 3, NULL, NULL),
-  ('Negotiation',       'Price / design discussion',          'active', 4, NULL, NULL),
-  ('Order Confirmed',   'Collect advance / PO',               'active', 5, NULL, NULL),
-  ('Production',        'Factory update to client',           'active', 6, NULL, NULL),
-  ('Delivered',         'Post-delivery check-in',             'active', 7, NULL, NULL),
-  ('Closed Won',        'Thank-you note / referral ask',      'active', 8, NULL, NULL),
-  ('Closed Lost',       'Archive lead',                       'dead',   9, NULL, NULL)
+  ('New Lead',        'Initial call / WhatsApp intro',  'active', 1, NULL, NULL),
+  ('Qualified',       'Site visit / measurement',       'active', 2, NULL, NULL),
+  ('Quotation Sent',  'Follow-up on quotation',         'active', 3, NULL, NULL),
+  ('Negotiation',     'Price / design discussion',      'active', 4, NULL, NULL),
+  ('Order Confirmed', 'Collect advance / PO',           'active', 5, NULL, NULL),
+  ('Production',      'Factory update to client',       'active', 6, NULL, NULL),
+  ('Delivered',       'Post-delivery check-in',         'active', 7, NULL, NULL),
+  ('Closed Won',      'Thank-you note / referral ask',  'active', 8, NULL, NULL),
+  ('Closed Lost',     'Archive lead',                   'dead',   9, NULL, NULL)
 ) AS v(stage, todo, grp, sort_order, wa_template, email_template)
 WHERE NOT EXISTS (SELECT 1 FROM public.stage_map);
 
 
--- ------------------------------------------------------------
--- 7. RELOAD POSTGREST SCHEMA CACHE
--- ------------------------------------------------------------
+-- ============================================================
+-- 9. RELOAD POSTGREST SCHEMA CACHE
+-- ============================================================
 NOTIFY pgrst, 'reload schema';
 
 
--- ------------------------------------------------------------
--- 8. VERIFY (optional — read-only checks)
--- ------------------------------------------------------------
--- Run these separately to confirm everything is in place:
+-- ============================================================
+-- 10. VERIFY (run these to confirm everything exists)
+-- ============================================================
+-- Clients columns:
+--   SELECT column_name, data_type, is_nullable, column_default
+--   FROM information_schema.columns
+--   WHERE table_schema='public' AND table_name='clients'
+--   ORDER BY ordinal_position;
 --
--- SELECT column_name, data_type, is_nullable, column_default
--- FROM information_schema.columns
--- WHERE table_schema='public' AND table_name='clients'
--- ORDER BY ordinal_position;
+-- Stage count:
+--   SELECT COUNT(*) AS stage_count FROM public.stage_map;
 --
--- SELECT COUNT(*) AS stage_count FROM public.stage_map;
--- SELECT COUNT(*) AS client_count FROM public.clients;
+-- Known users (must include every Auth user):
+--   SELECT * FROM public.list_known_users();
+--
+-- Profiles (should mirror auth.users):
+--   SELECT id, email, role FROM public.profiles ORDER BY email;
