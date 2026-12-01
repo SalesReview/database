@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS public.clients (
   bottom_rate_edit_allowance  integer DEFAULT 1,
   bottom_rate_edit_requested  boolean DEFAULT false,
 
-  -- Pipeline
+  -- Pipeline, remarks & notes
   done_stage                  text,
   todo_stage                  text,
   followup_date               date,
@@ -49,7 +49,7 @@ CREATE TABLE IF NOT EXISTS public.clients (
   remark_log                  jsonb DEFAULT '[]'::jsonb,
   notes                       text,
 
-  -- Approval / ownership
+  -- Approval / ownership / copy
   approved                    boolean DEFAULT false,
   approved_at                 timestamptz,
   approved_by                 text,
@@ -108,12 +108,13 @@ UPDATE public.clients SET toilet_door_qty            = 0           WHERE toilet_
 UPDATE public.clients SET bottom_rate_edits_used     = 0           WHERE bottom_rate_edits_used     IS NULL;
 UPDATE public.clients SET bottom_rate_edit_allowance = 1           WHERE bottom_rate_edit_allowance IS NULL;
 UPDATE public.clients SET bottom_rate_edit_requested = false       WHERE bottom_rate_edit_requested IS NULL;
-UPDATE public.clients SET updated_at                 = created_at  WHERE updated_at                 IS NULL;
+UPDATE public.clients SET updated_at                 = COALESCE(created_at, now()) WHERE updated_at IS NULL;
 
 -- Helpful indexes
 CREATE INDEX IF NOT EXISTS idx_clients_created_at   ON public.clients (created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_clients_assigned_to  ON public.clients (assigned_to);
 CREATE INDEX IF NOT EXISTS idx_clients_approved     ON public.clients (approved);
+CREATE INDEX IF NOT EXISTS idx_clients_done_stage   ON public.clients (done_stage);
 
 
 -- ============================================================
@@ -135,6 +136,9 @@ ALTER TABLE public.stage_map ADD COLUMN IF NOT EXISTS email_template  text;
 ALTER TABLE public.stage_map ADD COLUMN IF NOT EXISTS grp             text DEFAULT 'active';
 ALTER TABLE public.stage_map ADD COLUMN IF NOT EXISTS sort_order      integer DEFAULT 0;
 ALTER TABLE public.stage_map ADD COLUMN IF NOT EXISTS created_at      timestamptz DEFAULT now();
+
+UPDATE public.stage_map SET grp        = 'active' WHERE grp        IS NULL;
+UPDATE public.stage_map SET sort_order = 0        WHERE sort_order IS NULL;
 
 CREATE INDEX IF NOT EXISTS idx_stage_map_sort ON public.stage_map (sort_order);
 
@@ -184,7 +188,6 @@ CREATE TRIGGER on_auth_user_created
 
 -- ============================================================
 -- 5. BACKFILL profiles FROM EXISTING AUTH USERS
---    (fixes the "Owner dropdown is empty" issue)
 -- ============================================================
 INSERT INTO public.profiles (id, email, role)
 SELECT
@@ -200,8 +203,6 @@ WHERE p.id IS NULL
 
 -- ============================================================
 -- 6. HELPER RPC — list every auth user's email + role
---    Used by the Owner dropdown & Reassign modal so they never
---    go empty even if the profiles table is out of sync.
 -- ============================================================
 CREATE OR REPLACE FUNCTION public.list_known_users()
 RETURNS TABLE(email text, role text)
@@ -228,7 +229,6 @@ ALTER TABLE public.clients   ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.stage_map ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.profiles  ENABLE ROW LEVEL SECURITY;
 
--- Drop policies first so re-runs don't error
 DROP POLICY IF EXISTS "clients_select_all_authed"   ON public.clients;
 DROP POLICY IF EXISTS "clients_insert_authed"       ON public.clients;
 DROP POLICY IF EXISTS "clients_update_authed"       ON public.clients;
@@ -263,7 +263,13 @@ CREATE POLICY "clients_update_authed"
 CREATE POLICY "clients_delete_admin"
   ON public.clients FOR DELETE
   TO authenticated
-  USING ( lower(auth.jwt() ->> 'email') = 'salesreviewmanagement@gmail.com' );
+  USING (
+    lower(auth.jwt() ->> 'email') = 'salesreviewmanagement@gmail.com'
+    OR EXISTS (
+      SELECT 1 FROM public.profiles p
+      WHERE p.id = auth.uid() AND lower(p.role) = 'admin'
+    )
+  );
 
 -- ----- stage_map -----
 CREATE POLICY "stage_map_select_authed"
@@ -288,7 +294,6 @@ CREATE POLICY "stage_map_delete_authed"
   USING (true);
 
 -- ----- profiles -----
--- Any authenticated user can read profiles (dropdowns need it)
 CREATE POLICY "profiles_select_all_authed"
   ON public.profiles FOR SELECT
   TO authenticated
@@ -304,18 +309,57 @@ CREATE POLICY "profiles_update_own"
 -- ============================================================
 -- 8. SEED DEFAULT STAGES (only if stage_map is empty)
 -- ============================================================
+WITH default_templates AS (
+  SELECT
+    $$*Greetings from SRM Doors!*
+
+*Client Name:* {client_name}
+*Site / Project:* {site_name}
+*Kind Attention:* *{contact_person}*
+
+*Current Stage:* {stage}
+*Next Action:* {todo}
+
+🕒 *We look forward for our next discussion on or before:* {followup}
+
+{notes}
+
+SRM Doors — Quality You Can Trust$$::text AS wa_tpl,
+    $$Greetings from SRM Doors!
+
+Client Name: {client_name}
+Site / Project: {site_name}
+Kind Attention: {contact_person}
+
+Current Stage: {stage}
+Next Action: {todo}
+
+🕒 We look forward for our next discussion on or before: {followup}
+
+{notes}
+
+SRM Doors — Quality You Can Trust$$::text AS email_tpl
+)
 INSERT INTO public.stage_map (stage, todo, grp, sort_order, wa_template, email_template)
-SELECT * FROM (VALUES
-  ('New Lead',        'Initial call / WhatsApp intro',  'active', 1, NULL, NULL),
-  ('Qualified',       'Site visit / measurement',       'active', 2, NULL, NULL),
-  ('Quotation Sent',  'Follow-up on quotation',         'active', 3, NULL, NULL),
-  ('Negotiation',     'Price / design discussion',      'active', 4, NULL, NULL),
-  ('Order Confirmed', 'Collect advance / PO',           'active', 5, NULL, NULL),
-  ('Production',      'Factory update to client',       'active', 6, NULL, NULL),
-  ('Delivered',       'Post-delivery check-in',         'active', 7, NULL, NULL),
-  ('Closed Won',      'Thank-you note / referral ask',  'active', 8, NULL, NULL),
-  ('Closed Lost',     'Archive lead',                   'dead',   9, NULL, NULL)
-) AS v(stage, todo, grp, sort_order, wa_template, email_template)
+SELECT
+  v.stage,
+  v.todo,
+  v.grp,
+  v.sort_order,
+  t.wa_tpl,
+  t.email_tpl
+FROM (VALUES
+  ('New Lead',        'Initial call / WhatsApp intro',  'active', 1),
+  ('Qualified',       'Site visit / measurement',       'active', 2),
+  ('Quotation Sent',  'Follow-up on quotation',         'active', 3),
+  ('Negotiation',     'Price / design discussion',      'active', 4),
+  ('Order Confirmed', 'Collect advance / PO',           'active', 5),
+  ('Production',      'Factory update to client',       'active', 6),
+  ('Delivered',       'Post-delivery check-in',         'active', 7),
+  ('Closed Won',      'Thank-you note / referral ask',  'active', 8),
+  ('Closed Lost',     'Archive lead',                   'dead',   9)
+) AS v(stage, todo, grp, sort_order)
+CROSS JOIN default_templates t
 WHERE NOT EXISTS (SELECT 1 FROM public.stage_map);
 
 
@@ -328,17 +372,11 @@ NOTIFY pgrst, 'reload schema';
 -- ============================================================
 -- 10. VERIFY (run these to confirm everything exists)
 -- ============================================================
--- Clients columns:
---   SELECT column_name, data_type, is_nullable, column_default
---   FROM information_schema.columns
---   WHERE table_schema='public' AND table_name='clients'
---   ORDER BY ordinal_position;
+-- SELECT column_name, data_type, is_nullable, column_default
+-- FROM information_schema.columns
+-- WHERE table_schema='public' AND table_name='clients'
+-- ORDER BY ordinal_position;
 --
--- Stage count:
---   SELECT COUNT(*) AS stage_count FROM public.stage_map;
---
--- Known users (must include every Auth user):
---   SELECT * FROM public.list_known_users();
---
--- Profiles (should mirror auth.users):
---   SELECT id, email, role FROM public.profiles ORDER BY email;
+-- SELECT COUNT(*) AS stage_count FROM public.stage_map;
+-- SELECT * FROM public.list_known_users();
+-- SELECT id, email, role FROM public.profiles ORDER BY email;
