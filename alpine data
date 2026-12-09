@@ -1,4 +1,7 @@
 -- ============================================================================
+-- SRM DOORS — SALES CRM: ROBUST SUPABASE POSTGRESQL SCHEMA
+-- ============================================================================
+
 -- 1. EXTENSIONS & HELPER FUNCTIONS
 -- ============================================================================
 create extension if not exists "pgcrypto";
@@ -42,12 +45,14 @@ begin
 end;
 $$;
 
+revoke all on function public.is_crm_admin() from public, anon;
+revoke all on function public.current_user_email() from public, anon;
 grant execute on function public.is_crm_admin() to authenticated;
 grant execute on function public.current_user_email() to authenticated;
 
 
 -- ============================================================================
--- 2. PROFILES TABLE (User roles & login_valid_until expiry)
+-- 2. PROFILES TABLE (Roles, Login Expiry & Controlled Self-Renewal)
 -- ============================================================================
 create table if not exists public.profiles (
   id uuid primary key references auth.users(id) on delete cascade,
@@ -64,7 +69,9 @@ alter table public.profiles add column if not exists login_valid_until date;
 alter table public.profiles add column if not exists created_at timestamptz not null default now();
 alter table public.profiles add column if not exists updated_at timestamptz not null default now();
 
-create unique index if not exists idx_profiles_email_lower on public.profiles (lower(email)) where email is not null;
+create unique index if not exists idx_profiles_email_lower
+  on public.profiles (lower(email))
+  where email is not null;
 
 create or replace function public.handle_new_user()
 returns trigger
@@ -114,7 +121,7 @@ begin
       raise exception 'Only CRM admin can change user roles';
     end if;
     if new.login_valid_until is distinct from old.login_valid_until then
-      raise exception 'Only CRM admin can modify login_valid_until';
+      raise exception 'Only CRM admin can set or modify login_valid_until directly';
     end if;
   end if;
   return new;
@@ -130,6 +137,33 @@ drop trigger if exists trg_profiles_updated_at on public.profiles;
 create trigger trg_profiles_updated_at
   before update on public.profiles
   for each row execute function public.set_updated_at();
+
+-- Allows an authenticated user to extend their own validity by 1..90 days (default 30)
+create or replace function public.renew_my_login_validity(p_days integer default 30)
+returns date
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_days integer := greatest(1, least(coalesce(p_days, 30), 90));
+  v_new_date date := (current_date + v_days);
+begin
+  if auth.uid() is null then
+    raise exception 'Not authenticated';
+  end if;
+
+  update public.profiles
+  set login_valid_until = v_new_date,
+      updated_at = now()
+  where id = auth.uid();
+
+  return v_new_date;
+end;
+$$;
+
+revoke all on function public.renew_my_login_validity(integer) from public, anon;
+grant execute on function public.renew_my_login_validity(integer) to authenticated;
 
 
 -- ============================================================================
@@ -153,6 +187,8 @@ alter table public.stage_map add column if not exists grp text not null default 
 alter table public.stage_map add column if not exists sort_order integer not null default 0;
 alter table public.stage_map add column if not exists updated_at timestamptz not null default now();
 
+create index if not exists idx_stage_map_sort_order on public.stage_map (sort_order asc, created_at asc);
+
 drop trigger if exists trg_stage_map_updated_at on public.stage_map;
 create trigger trg_stage_map_updated_at
   before update on public.stage_map
@@ -160,7 +196,7 @@ create trigger trg_stage_map_updated_at
 
 
 -- ============================================================================
--- 4. CLIENTS TABLE (All CRM fields, logs, quotas, multi-owner & hidden_for)
+-- 4. CLIENTS TABLE (Leads, Specs, Rate/Fees Quotas, Remarks & Ownership)
 -- ============================================================================
 create table if not exists public.clients (
   id uuid primary key default gen_random_uuid(),
@@ -191,6 +227,7 @@ create table if not exists public.clients (
   generators text,
   tiles text,
   wooden_flooring text,
+  cloth_dry_rack text,
 
   -- Commercial Rates & Edit Quotas
   bottom_rate numeric(12, 2),
@@ -241,6 +278,7 @@ alter table public.clients add column if not exists lifts text;
 alter table public.clients add column if not exists generators text;
 alter table public.clients add column if not exists tiles text;
 alter table public.clients add column if not exists wooden_flooring text;
+alter table public.clients add column if not exists cloth_dry_rack text;
 
 alter table public.clients add column if not exists bottom_rate numeric(12, 2);
 alter table public.clients add column if not exists bottom_rate_edits_used integer not null default 0;
@@ -274,6 +312,67 @@ create index if not exists idx_clients_created_by on public.clients (lower(creat
 create index if not exists idx_clients_assigned_owners_gin on public.clients using gin (assigned_owners);
 create index if not exists idx_clients_hidden_for_gin on public.clients using gin (hidden_for);
 
+-- Enforce rate/fees edit quotas and approval immutability for non-admin users
+create or replace function public.guard_client_mutations()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if not public.is_crm_admin() then
+    -- Prevent non-admins from reassigning ownership or altering created_by / approval metadata
+    if new.assigned_to is distinct from old.assigned_to
+       or new.assigned_owners is distinct from old.assigned_owners
+       or new.created_by is distinct from old.created_by
+       or new.approved_at is distinct from old.approved_at
+       or new.approved_by is distinct from old.approved_by then
+      raise exception 'Only CRM admin can modify ownership, creator, or approval audit fields';
+    end if;
+
+    -- Prevent un-approving an already approved lead
+    if old.approved is true and new.approved is distinct from true then
+      raise exception 'Approved leads cannot be reverted by non-admin users';
+    end if;
+
+    -- Prevent non-admins from increasing their own edit allowances or clearing edit requests unilaterally
+    if new.bottom_rate_edit_allowance is distinct from old.bottom_rate_edit_allowance then
+      raise exception 'Only CRM admin can change bottom_rate_edit_allowance';
+    end if;
+    if new.fees_accepted_edit_allowance is distinct from old.fees_accepted_edit_allowance then
+      raise exception 'Only CRM admin can change fees_accepted_edit_allowance';
+    end if;
+
+    -- Bottom Rate edit quota check
+    if new.bottom_rate is distinct from old.bottom_rate then
+      if coalesce(old.bottom_rate_edits_used, 0) >= coalesce(old.bottom_rate_edit_allowance, 1) then
+        raise exception 'Bottom Rate edit quota exceeded; request admin reassignment';
+      end if;
+      if coalesce(new.bottom_rate_edits_used, 0) <= coalesce(old.bottom_rate_edits_used, 0) then
+        raise exception 'bottom_rate_edits_used must increment when bottom_rate changes';
+      end if;
+    end if;
+
+    -- Fees Accepted edit quota check
+    if new.fees_accepted is distinct from old.fees_accepted then
+      if coalesce(old.fees_accepted_edits_used, 0) >= coalesce(old.fees_accepted_edit_allowance, 1) then
+        raise exception 'Fees Accepted edit quota exceeded; request admin permission';
+      end if;
+      if coalesce(new.fees_accepted_edits_used, 0) <= coalesce(old.fees_accepted_edits_used, 0) then
+        raise exception 'fees_accepted_edits_used must increment when fees_accepted changes';
+      end if;
+    end if;
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_guard_client_mutations on public.clients;
+create trigger trg_guard_client_mutations
+  before update on public.clients
+  for each row execute function public.guard_client_mutations();
+
 drop trigger if exists trg_clients_updated_at on public.clients;
 create trigger trg_clients_updated_at
   before update on public.clients
@@ -281,7 +380,7 @@ create trigger trg_clients_updated_at
 
 
 -- ============================================================================
--- 5. CUSTOM_CLIENT_COLUMNS, OWNER_COLUMN_PERMISSIONS & DASHBOARD PREFS
+-- 5. CUSTOM COLUMNS, OWNER PERMISSIONS & USER DASHBOARD PREFERENCES
 -- ============================================================================
 create table if not exists public.custom_client_columns (
   id uuid primary key default gen_random_uuid(),
@@ -302,7 +401,6 @@ create trigger trg_owner_col_perms_updated_at
   before update on public.owner_column_permissions
   for each row execute function public.set_updated_at();
 
--- Replaces localStorage for Custom Dashboard Blocks & Pinned Top Stages (per user)
 create table if not exists public.user_dashboard_preferences (
   user_id uuid primary key references auth.users(id) on delete cascade,
   custom_blocks jsonb not null default '[]'::jsonb,
@@ -318,7 +416,7 @@ create trigger trg_user_dashboard_prefs_updated_at
 
 
 -- ============================================================================
--- 6. RPC FUNCTION: admin_add_client_column (Admin UI Column Creator)
+-- 6. RPC: admin_add_client_column (Dynamic Column Creation from Admin UI)
 -- ============================================================================
 create or replace function public.admin_add_client_column(
   p_col_key text,
@@ -376,8 +474,6 @@ begin
     set col_label = excluded.col_label,
         col_type = excluded.col_type;
 
-  perform pg_notify('pgrst', 'reload schema');
-
   return jsonb_build_object(
     'col_key', v_key,
     'col_label', v_label,
@@ -391,7 +487,7 @@ grant execute on function public.admin_add_client_column(text, text, text) to au
 
 
 -- ============================================================================
--- 7. ROW LEVEL SECURITY (RLS) POLICIES & TABLE GRANTS
+-- 7. GRANTS & ROW LEVEL SECURITY (RLS) POLICIES
 -- ============================================================================
 grant select, insert, update, delete on table public.profiles to authenticated;
 grant select, insert, update, delete on table public.stage_map to authenticated;
@@ -407,7 +503,7 @@ alter table public.custom_client_columns enable row level security;
 alter table public.owner_column_permissions enable row level security;
 alter table public.user_dashboard_preferences enable row level security;
 
--- PROFILES POLICIES
+-- PROFILES
 drop policy if exists "profiles_select_own_or_admin" on public.profiles;
 create policy "profiles_select_own_or_admin"
   on public.profiles for select
@@ -427,7 +523,7 @@ create policy "profiles_insert_admin_or_self"
   to authenticated
   with check (id = auth.uid() or public.is_crm_admin());
 
--- STAGE_MAP POLICIES
+-- STAGE_MAP
 drop policy if exists "stage_map_select_authenticated" on public.stage_map;
 create policy "stage_map_select_authenticated"
   on public.stage_map for select
@@ -453,7 +549,7 @@ create policy "stage_map_delete_authenticated"
   to authenticated
   using (true);
 
--- CLIENTS POLICIES
+-- CLIENTS
 drop policy if exists "clients_select_admin_or_assigned" on public.clients;
 create policy "clients_select_admin_or_assigned"
   on public.clients for select
@@ -487,12 +583,15 @@ create policy "clients_update_admin_or_assigned"
   using (
     public.is_crm_admin()
     or (
-      assigned_owners @> jsonb_build_array(public.current_user_email())
-      or lower(coalesce(assigned_to, '')) = public.current_user_email()
-      or (
-        jsonb_array_length(coalesce(assigned_owners, '[]'::jsonb)) = 0
-        and coalesce(assigned_to, '') = ''
-        and lower(coalesce(created_by, '')) = public.current_user_email()
+      not (hidden_for @> jsonb_build_array(public.current_user_email()))
+      and (
+        assigned_owners @> jsonb_build_array(public.current_user_email())
+        or lower(coalesce(assigned_to, '')) = public.current_user_email()
+        or (
+          jsonb_array_length(coalesce(assigned_owners, '[]'::jsonb)) = 0
+          and coalesce(assigned_to, '') = ''
+          and lower(coalesce(created_by, '')) = public.current_user_email()
+        )
       )
     )
   )
@@ -515,7 +614,7 @@ create policy "clients_delete_admin"
   to authenticated
   using (public.is_crm_admin());
 
--- CUSTOM_CLIENT_COLUMNS POLICIES
+-- CUSTOM_CLIENT_COLUMNS
 drop policy if exists "custom_cols_select_authenticated" on public.custom_client_columns;
 create policy "custom_cols_select_authenticated"
   on public.custom_client_columns for select
@@ -529,15 +628,15 @@ create policy "custom_cols_admin_write"
   using (public.is_crm_admin())
   with check (public.is_crm_admin());
 
--- OWNER_COLUMN_PERMISSIONS POLICIES
+-- OWNER_COLUMN_PERMISSIONS
 drop policy if exists "col_perms_select_own_or_admin" on public.owner_column_permissions;
 create policy "col_perms_select_own_or_admin"
   on public.owner_column_permissions for select
   to authenticated
   using (lower(owner_email) = public.current_user_email() or public.is_crm_admin());
 
-drop policy if exists "col_perms_admin_write" on public.owner_column_permissions;
-create policy "col_perms_admin_write"
+drop policy if exists "col_perms_admin_insert" on public.owner_column_permissions;
+create policy "col_perms_admin_insert"
   on public.owner_column_permissions for insert
   to authenticated
   with check (public.is_crm_admin());
@@ -555,7 +654,7 @@ create policy "col_perms_admin_delete"
   to authenticated
   using (public.is_crm_admin());
 
--- USER_DASHBOARD_PREFERENCES POLICIES (Each user reads/writes their own row; admin can read/manage)
+-- USER_DASHBOARD_PREFERENCES
 drop policy if exists "dash_prefs_select_own_or_admin" on public.user_dashboard_preferences;
 create policy "dash_prefs_select_own_or_admin"
   on public.user_dashboard_preferences for select
@@ -583,30 +682,24 @@ create policy "dash_prefs_delete_own_or_admin"
 
 
 -- ============================================================================
--- 8. OPTIONAL SAMPLE STAGES (Uncomment if starting with an empty stage_map)
+-- 8. SEED DEFAULT STAGES (ONLY WHEN STAGE_MAP IS EMPTY) & METADATA SYNC
 -- ============================================================================
-/*
-insert into public.stage_map (stage, todo, grp, sort_order) values
-  ('New Lead', 'Initial Call & Intro', 'active', 1),
-  ('Site Visit Scheduled', 'Conduct Site Visit', 'active', 2),
-  ('Quotation Sent', 'Follow Up on Quote', 'active', 3),
-  ('Sample / Specs Review', 'Clarify Door Specs', 'active', 4),
-  ('Negotiation', 'Finalize Rate & Terms', 'active', 5),
-  ('Order Won', 'Share PO & Kickoff', 'active', 6),
-  ('Lost / Not Viable', 'Archive Lead', 'dead', 7);
-*/
-
-
--- ============================================================================
--- 9. CUSTOM COLUMN: CLOTH DRY RACK & SCHEMA CACHE RELOAD
--- ============================================================================
-alter table public.clients
-  add column if not exists cloth_dry_rack text;
+insert into public.stage_map (stage, todo, grp, sort_order)
+select v.stage, v.todo, v.grp, v.sort_order
+from (
+  values
+    ('New Lead', 'Initial Call & Intro', 'active', 1),
+    ('Site Visit Scheduled', 'Conduct Site Visit', 'active', 2),
+    ('Quotation Sent', 'Follow Up on Quote', 'active', 3),
+    ('Sample / Specs Review', 'Clarify Door Specs', 'active', 4),
+    ('Negotiation', 'Finalize Rate & Terms', 'active', 5),
+    ('Order Won', 'Share PO & Kickoff', 'active', 6),
+    ('Lost / Not Viable', 'Archive Lead', 'dead', 7)
+) as v(stage, todo, grp, sort_order)
+where not exists (select 1 from public.stage_map);
 
 insert into public.custom_client_columns (col_key, col_label, col_type)
 values ('cloth_dry_rack', 'Cloth Dry Rack', 'text')
 on conflict (col_key) do update
   set col_label = excluded.col_label,
       col_type = excluded.col_type;
-
-select pg_notify('pgrst', 'reload schema');
