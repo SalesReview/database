@@ -32,7 +32,104 @@ language sql
 stable
 set search_path = public
 as $$
-  select lower(coalesce(auth.jwt() ->> 'email', ''));
+  select lower(trim(coalesce(auth.jwt() ->> 'email', '')));
+$$;
+
+create or replace function public.safe_jsonb_array(p_val jsonb)
+returns jsonb
+language plpgsql
+immutable
+as $$
+declare
+  v_txt text;
+  v_parsed jsonb;
+begin
+  if p_val is null then
+    return '[]'::jsonb;
+  end if;
+
+  if jsonb_typeof(p_val) = 'array' then
+    return p_val;
+  end if;
+
+  if jsonb_typeof(p_val) = 'string' then
+    v_txt := trim(p_val #>> '{}');
+    if v_txt = '' then
+      return '[]'::jsonb;
+    end if;
+    begin
+      v_parsed := v_txt::jsonb;
+      if jsonb_typeof(v_parsed) = 'array' then
+        return v_parsed;
+      end if;
+    exception when others then
+      null;
+    end;
+    return jsonb_build_array(v_txt);
+  end if;
+
+  return '[]'::jsonb;
+end;
+$$;
+
+create or replace function public.safe_jsonb_object(p_val jsonb)
+returns jsonb
+language plpgsql
+immutable
+as $$
+declare
+  v_txt text;
+  v_parsed jsonb;
+begin
+  if p_val is null then
+    return '{}'::jsonb;
+  end if;
+
+  if jsonb_typeof(p_val) = 'object' then
+    return p_val;
+  end if;
+
+  if jsonb_typeof(p_val) = 'string' then
+    v_txt := trim(p_val #>> '{}');
+    if v_txt = '' then
+      return '{}'::jsonb;
+    end if;
+    begin
+      v_parsed := v_txt::jsonb;
+      if jsonb_typeof(v_parsed) = 'object' then
+        return v_parsed;
+      end if;
+    exception when others then
+      null;
+    end;
+  end if;
+
+  return '{}'::jsonb;
+end;
+$$;
+
+create or replace function public.resolve_user_text_override(
+  p_overrides jsonb,
+  p_user_email text,
+  p_field text,
+  p_fallback text,
+  p_is_admin boolean default false
+)
+returns text
+language plpgsql
+immutable
+as $$
+declare
+  v_user_map jsonb;
+begin
+  if not p_is_admin and coalesce(trim(p_user_email), '') <> '' then
+    v_user_map := public.safe_jsonb_object(public.safe_jsonb_object(p_overrides) -> lower(trim(p_user_email)));
+    if v_user_map ? p_field then
+      return coalesce(v_user_map ->> p_field, '');
+    end if;
+  end if;
+  return coalesce(p_fallback, '');
+end;
 $$;
 
 create or replace function public.set_updated_at()
@@ -47,8 +144,14 @@ $$;
 
 revoke all on function public.is_crm_admin() from public, anon;
 revoke all on function public.current_user_email() from public, anon;
+revoke all on function public.safe_jsonb_array(jsonb) from public, anon;
+revoke all on function public.safe_jsonb_object(jsonb) from public, anon;
+revoke all on function public.resolve_user_text_override(jsonb, text, text, text, boolean) from public, anon;
 grant execute on function public.is_crm_admin() to authenticated;
 grant execute on function public.current_user_email() to authenticated;
+grant execute on function public.safe_jsonb_array(jsonb) to authenticated;
+grant execute on function public.safe_jsonb_object(jsonb) to authenticated;
+grant execute on function public.resolve_user_text_override(jsonb, text, text, text, boolean) to authenticated;
 
 
 -- ============================================================================
@@ -138,7 +241,6 @@ create trigger trg_profiles_updated_at
   before update on public.profiles
   for each row execute function public.set_updated_at();
 
--- Allows an authenticated user to extend their own validity by 1..90 days (default 30)
 create or replace function public.renew_my_login_validity(p_days integer default 30)
 returns date
 language plpgsql
@@ -196,7 +298,7 @@ create trigger trg_stage_map_updated_at
 
 
 -- ============================================================================
--- 4. CLIENTS TABLE (Leads, Specs, Rate/Fees Quotas, Remarks & Ownership)
+-- 4. CLIENTS TABLE (Per-Login Isolated Columns & Isolated Per-Login Remark Logs)
 -- ============================================================================
 create table if not exists public.clients (
   id uuid primary key default gen_random_uuid(),
@@ -245,17 +347,24 @@ create table if not exists public.clients (
   todo_stage text,
   followup_date date,
   remark text,
-  remark_log jsonb not null default '[]'::jsonb,
+  remark_log jsonb not null default '{}'::jsonb,
   notes text,
+  status text not null default 'Pending Approval',
 
-  -- Ownership, Approval & Visibility
+  -- Per-Login Isolated Overrides & Approvals
+  user_overrides jsonb not null default '{}'::jsonb,
+  user_approvals jsonb not null default '{}'::jsonb,
+
+  -- Ownership, Approval, Per-Login Date Added & Visibility
   assigned_to text,
   assigned_owners jsonb not null default '[]'::jsonb,
   created_by text,
+  user_added_dates jsonb not null default '{}'::jsonb,
   copied_from uuid,
   hidden_for jsonb not null default '[]'::jsonb,
 
   approved boolean not null default false,
+  approved_by_users jsonb not null default '[]'::jsonb,
   approved_at timestamptz,
   approved_by text,
 
@@ -291,18 +400,133 @@ alter table public.clients add column if not exists fees_accepted_edit_allowance
 alter table public.clients add column if not exists fees_accepted_edit_requested boolean not null default false;
 
 alter table public.clients add column if not exists remark text;
-alter table public.clients add column if not exists remark_log jsonb not null default '[]'::jsonb;
+alter table public.clients add column if not exists remark_log jsonb not null default '{}'::jsonb;
 alter table public.clients add column if not exists notes text;
+alter table public.clients add column if not exists status text not null default 'Pending Approval';
+alter table public.clients add column if not exists user_overrides jsonb not null default '{}'::jsonb;
+alter table public.clients add column if not exists user_approvals jsonb not null default '{}'::jsonb;
 alter table public.clients add column if not exists assigned_to text;
 alter table public.clients add column if not exists assigned_owners jsonb not null default '[]'::jsonb;
 alter table public.clients add column if not exists created_by text;
+alter table public.clients add column if not exists user_added_dates jsonb not null default '{}'::jsonb;
 alter table public.clients add column if not exists copied_from uuid;
 alter table public.clients add column if not exists hidden_for jsonb not null default '[]'::jsonb;
 alter table public.clients add column if not exists approved boolean not null default false;
+alter table public.clients add column if not exists approved_by_users jsonb not null default '[]'::jsonb;
 alter table public.clients add column if not exists approved_at timestamptz;
 alter table public.clients add column if not exists approved_by text;
 alter table public.clients add column if not exists created_at timestamptz not null default now();
 alter table public.clients add column if not exists updated_at timestamptz not null default now();
+
+-- Drop dependent view before altering column types on public.clients
+drop view if exists public.clients_login_view;
+
+-- Convert any non-jsonb columns safely
+do $$
+declare
+  v_col text;
+  v_default_sql text;
+begin
+  for v_col, v_default_sql in
+    select * from (
+      values
+        ('assigned_owners', '''[]''::jsonb'),
+        ('hidden_for', '''[]''::jsonb'),
+        ('approved_by_users', '''[]''::jsonb'),
+        ('user_added_dates', '''{}''::jsonb'),
+        ('user_overrides', '''{}''::jsonb'),
+        ('user_approvals', '''{}''::jsonb')
+    ) as t(col_name, def_expr)
+  loop
+    if exists (
+      select 1
+      from information_schema.columns
+      where table_schema = 'public'
+        and table_name = 'clients'
+        and column_name = v_col
+        and data_type <> 'jsonb'
+    ) then
+      execute format('alter table public.clients alter column %I drop default', v_col);
+      execute format(
+        'alter table public.clients alter column %I type jsonb using (case when %I is null or btrim(%I::text) = '''' then %s else %I::jsonb end)',
+        v_col, v_col, v_col, v_default_sql, v_col
+      );
+      execute format('alter table public.clients alter column %I set default %s', v_col, v_default_sql);
+    end if;
+  end loop;
+end $$;
+
+-- Normalize remark_log into a per-login object map {"email": [...]}
+create or replace function public.normalize_per_login_remark_log(
+  p_raw jsonb,
+  p_fallback_email text default 'user'
+)
+returns jsonb
+language plpgsql
+immutable
+as $$
+declare
+  v_obj jsonb;
+  v_arr jsonb;
+  v_elem jsonb;
+  v_by text;
+  v_bucket jsonb;
+  v_out jsonb := '{}'::jsonb;
+  v_default_email text := coalesce(nullif(lower(trim(coalesce(p_fallback_email, ''))), ''), 'user');
+begin
+  if p_raw is null then
+    return '{}'::jsonb;
+  end if;
+
+  if jsonb_typeof(p_raw) = 'object' then
+    v_obj := public.safe_jsonb_object(p_raw);
+    for v_by, v_bucket in select key, value from jsonb_each(v_obj)
+    loop
+      v_by := coalesce(nullif(lower(trim(v_by)), ''), v_default_email);
+      v_out := jsonb_set(
+        v_out,
+        array[v_by],
+        public.safe_jsonb_array(v_bucket),
+        true
+      );
+    end loop;
+    return v_out;
+  end if;
+
+  if jsonb_typeof(p_raw) = 'array' then
+    v_arr := public.safe_jsonb_array(p_raw);
+    for v_elem in select value from jsonb_array_elements(v_arr)
+    loop
+      v_by := coalesce(
+        nullif(lower(trim(coalesce(v_elem ->> 'by', ''))), ''),
+        v_default_email
+      );
+      v_bucket := public.safe_jsonb_array(v_out -> v_by) || jsonb_build_array(v_elem);
+      v_out := jsonb_set(v_out, array[v_by], v_bucket, true);
+    end loop;
+    return v_out;
+  end if;
+
+  return '{}'::jsonb;
+end;
+$$;
+
+do $$
+begin
+  if exists (
+    select 1
+    from information_schema.columns
+    where table_schema = 'public'
+      and table_name = 'clients'
+      and column_name = 'remark_log'
+  ) then
+    alter table public.clients alter column remark_log drop default;
+    alter table public.clients
+      alter column remark_log type jsonb
+      using public.normalize_per_login_remark_log(remark_log::jsonb, coalesce(created_by, assigned_to, 'user'));
+    alter table public.clients alter column remark_log set default '{}'::jsonb;
+  end if;
+end $$;
 
 create index if not exists idx_clients_created_at on public.clients (created_at desc);
 create index if not exists idx_clients_done_stage on public.clients (done_stage);
@@ -311,31 +535,522 @@ create index if not exists idx_clients_assigned_to on public.clients (lower(assi
 create index if not exists idx_clients_created_by on public.clients (lower(created_by));
 create index if not exists idx_clients_assigned_owners_gin on public.clients using gin (assigned_owners);
 create index if not exists idx_clients_hidden_for_gin on public.clients using gin (hidden_for);
+create index if not exists idx_clients_approved_by_users_gin on public.clients using gin (approved_by_users);
+create index if not exists idx_clients_remark_log_gin on public.clients using gin (remark_log);
+create index if not exists idx_clients_user_overrides_gin on public.clients using gin (user_overrides);
 
--- Enforce rate/fees edit quotas and approval immutability for non-admin users
+-- Maintain actual per-login Date Added timestamps in user_added_dates
+create or replace function public.sync_user_added_dates()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_map jsonb;
+  v_base_ts text;
+  v_actor text;
+  v_owner text;
+begin
+  v_map := public.safe_jsonb_object(new.user_added_dates);
+  new.assigned_owners := public.safe_jsonb_array(new.assigned_owners);
+  new.hidden_for := public.safe_jsonb_array(new.hidden_for);
+  new.approved_by_users := public.safe_jsonb_array(new.approved_by_users);
+  new.user_overrides := public.safe_jsonb_object(new.user_overrides);
+  new.user_approvals := public.safe_jsonb_object(new.user_approvals);
+
+  v_base_ts := to_char(coalesce(new.created_at, now()) at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"');
+  v_actor := public.current_user_email();
+
+  if tg_op = 'INSERT' then
+    if trim(coalesce(new.created_by, '')) <> '' then
+      v_owner := lower(trim(new.created_by));
+      if not (v_map ? v_owner) then
+        v_map := jsonb_set(v_map, array[v_owner], to_jsonb(v_base_ts), true);
+      end if;
+    end if;
+
+    if trim(coalesce(new.assigned_to, '')) <> '' then
+      v_owner := lower(trim(new.assigned_to));
+      if not (v_map ? v_owner) then
+        v_map := jsonb_set(v_map, array[v_owner], to_jsonb(v_base_ts), true);
+      end if;
+    end if;
+
+    for v_owner in
+      select lower(trim(elem))
+      from jsonb_array_elements_text(new.assigned_owners) as elem
+      where trim(elem) <> ''
+    loop
+      if not (v_map ? v_owner) then
+        v_map := jsonb_set(v_map, array[v_owner], to_jsonb(v_base_ts), true);
+      end if;
+    end loop;
+
+    if v_actor <> '' and not (v_map ? v_actor) then
+      v_map := jsonb_set(v_map, array[v_actor], to_jsonb(v_base_ts), true);
+    end if;
+  else
+    if trim(coalesce(new.assigned_to, '')) <> '' then
+      v_owner := lower(trim(new.assigned_to));
+      if not (v_map ? v_owner) then
+        v_map := jsonb_set(v_map, array[v_owner], to_jsonb(now()), true);
+      end if;
+    end if;
+
+    for v_owner in
+      select lower(trim(elem))
+      from jsonb_array_elements_text(new.assigned_owners) as elem
+      where trim(elem) <> ''
+    loop
+      if not (v_map ? v_owner) then
+        v_map := jsonb_set(v_map, array[v_owner], to_jsonb(now()), true);
+      end if;
+    end loop;
+
+    if v_actor <> '' and not (v_map ? v_actor) then
+      v_map := jsonb_set(v_map, array[v_actor], to_jsonb(now()), true);
+    end if;
+  end if;
+
+  new.user_added_dates := v_map;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_sync_user_added_dates on public.clients;
+create trigger trg_sync_user_added_dates
+  before insert or update on public.clients
+  for each row execute function public.sync_user_added_dates();
+
+-- Backfill user_added_dates for existing rows
+update public.clients c
+set user_added_dates = (
+  select coalesce(
+    jsonb_object_agg(
+      k,
+      to_char(coalesce(c.created_at, now()) at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+    ),
+    '{}'::jsonb
+  )
+  from (
+    select distinct lower(trim(src_email)) as k
+    from (
+      select c.created_by as src_email
+      union all
+      select c.assigned_to as src_email
+      union all
+      select elem as src_email
+      from jsonb_array_elements_text(public.safe_jsonb_array(c.assigned_owners)) as elem
+    ) sub
+    where trim(coalesce(src_email, '')) <> ''
+  ) keys_sub
+)
+where public.safe_jsonb_object(c.user_added_dates) = '{}'::jsonb;
+
+-- Backfill approved_by_users for existing approved rows
+update public.clients
+set approved_by_users = case
+  when approved is true and trim(coalesce(approved_by, '')) <> '' then
+    jsonb_build_array(lower(trim(approved_by)))
+  else
+    '[]'::jsonb
+end
+where public.safe_jsonb_array(approved_by_users) = '[]'::jsonb
+  and approved is true
+  and trim(coalesce(approved_by, '')) <> '';
+
+create or replace function public.compute_client_status(
+  p_assigned_to text,
+  p_assigned_owners jsonb,
+  p_approved_by_users jsonb,
+  p_is_admin boolean default false,
+  p_viewer_email text default ''
+)
+returns text
+language plpgsql
+stable
+as $$
+declare
+  v_owners jsonb := public.safe_jsonb_array(p_assigned_owners);
+  v_approved jsonb := public.safe_jsonb_array(p_approved_by_users);
+  v_all_owners text[];
+  v_approved_list text[];
+  v_unapproved_list text[];
+  v_email text;
+  v_viewer text := lower(trim(coalesce(p_viewer_email, '')));
+begin
+  if not p_is_admin then
+    if v_viewer <> '' and (v_approved @> jsonb_build_array(v_viewer)) then
+      return 'Approved';
+    end if;
+    return 'Pending Approval';
+  end if;
+
+  select coalesce(array_agg(distinct e order by e), array[]::text[])
+  into v_all_owners
+  from (
+    select lower(trim(coalesce(p_assigned_to, ''))) as e
+    union
+    select lower(trim(elem)) as e
+    from jsonb_array_elements_text(v_owners) as elem
+    union
+    select lower(trim(elem)) as e
+    from jsonb_array_elements_text(v_approved) as elem
+  ) s
+  where e <> '';
+
+  v_approved_list := array[]::text[];
+  v_unapproved_list := array[]::text[];
+
+  foreach v_email in array v_all_owners
+  loop
+    if v_approved @> jsonb_build_array(v_email) then
+      v_approved_list := array_append(v_approved_list, v_email);
+    else
+      v_unapproved_list := array_append(v_unapproved_list, v_email);
+    end if;
+  end loop;
+
+  if cardinality(v_all_owners) = 0 then
+    if jsonb_array_length(v_approved) > 0 then
+      return 'Approved by: ' || (
+        select string_agg(lower(trim(elem)), ', ' order by lower(trim(elem)))
+        from jsonb_array_elements_text(v_approved) as elem
+        where trim(elem) <> ''
+      );
+    end if;
+    return 'Pending Approval';
+  end if;
+
+  return 'Approved: ' || coalesce(nullif(array_to_string(v_approved_list, ', '), ''), 'None')
+      || ' | Not Approved: ' || coalesce(nullif(array_to_string(v_unapproved_list, ', '), ''), 'None');
+end;
+$$;
+
+revoke all on function public.compute_client_status(text, jsonb, jsonb, boolean, text) from public, anon;
+grant execute on function public.compute_client_status(text, jsonb, jsonb, boolean, text) to authenticated;
+
+-- STRICT PER-LOGIN ISOLATION FOR REMARK_LOG & ALL COLUMN OVERRIDES
+create or replace function public.sync_isolated_per_login_remarks_and_overrides()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_actor text := public.current_user_email();
+  v_log_map jsonb;
+  v_actor_log jsonb;
+  v_incoming_log jsonb;
+  v_new_remark text;
+  v_old_remark text;
+  v_overrides_map jsonb;
+  v_actor_overrides jsonb;
+  v_is_admin boolean := public.is_crm_admin();
+  v_ts text := to_char(now() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"');
+begin
+  v_actor := coalesce(
+    nullif(v_actor, ''),
+    nullif(lower(trim(coalesce(new.created_by, ''))), ''),
+    'user'
+  );
+
+  if tg_op = 'INSERT' then
+    v_log_map := public.normalize_per_login_remark_log(new.remark_log, v_actor);
+    v_actor_log := public.safe_jsonb_array(v_log_map -> v_actor);
+    v_new_remark := trim(coalesce(new.remark, ''));
+
+    if v_new_remark <> '' and jsonb_array_length(v_actor_log) = 0 then
+      v_actor_log := v_actor_log || jsonb_build_array(
+        jsonb_build_object(
+          'text', v_new_remark,
+          'by', v_actor,
+          'at', v_ts
+        )
+      );
+    end if;
+
+    v_log_map := jsonb_set(v_log_map, array[v_actor], v_actor_log, true);
+    new.remark_log := v_log_map;
+
+    v_overrides_map := public.safe_jsonb_object(new.user_overrides);
+    v_actor_overrides := public.safe_jsonb_object(v_overrides_map -> v_actor);
+    if v_new_remark <> '' then
+      v_actor_overrides := jsonb_set(v_actor_overrides, '{remark}', to_jsonb(new.remark), true);
+    end if;
+    if new.done_stage is not null then
+      v_actor_overrides := jsonb_set(v_actor_overrides, '{done_stage}', to_jsonb(new.done_stage), true);
+    end if;
+    if new.todo_stage is not null then
+      v_actor_overrides := jsonb_set(v_actor_overrides, '{todo_stage}', to_jsonb(new.todo_stage), true);
+    end if;
+    if new.followup_date is not null then
+      v_actor_overrides := jsonb_set(v_actor_overrides, '{followup_date}', to_jsonb(new.followup_date::text), true);
+    end if;
+    if new.bottom_rate is not null then
+      v_actor_overrides := jsonb_set(v_actor_overrides, '{bottom_rate}', to_jsonb(new.bottom_rate), true);
+    end if;
+    if new.fees_accepted is not null then
+      v_actor_overrides := jsonb_set(v_actor_overrides, '{fees_accepted}', to_jsonb(new.fees_accepted), true);
+    end if;
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{remark_log}', v_actor_log, true);
+    v_overrides_map := jsonb_set(v_overrides_map, array[v_actor], v_actor_overrides, true);
+    new.user_overrides := v_overrides_map;
+
+    return new;
+  end if;
+
+  -- UPDATE: start strictly from OLD per-login maps so another login's data is never overwritten or leaked
+  v_log_map := public.normalize_per_login_remark_log(old.remark_log, v_actor);
+  v_actor_log := public.safe_jsonb_array(v_log_map -> v_actor);
+
+  v_overrides_map := public.safe_jsonb_object(old.user_overrides);
+  v_actor_overrides := public.safe_jsonb_object(v_overrides_map -> v_actor);
+
+  if public.safe_jsonb_object(new.user_overrides) ? v_actor then
+    v_actor_overrides := v_actor_overrides || public.safe_jsonb_object(public.safe_jsonb_object(new.user_overrides) -> v_actor);
+  end if;
+
+  if jsonb_typeof(new.remark_log) = 'object' and (new.remark_log ? v_actor) then
+    v_incoming_log := public.safe_jsonb_array(new.remark_log -> v_actor);
+    if jsonb_array_length(v_incoming_log) >= jsonb_array_length(v_actor_log) then
+      v_actor_log := v_incoming_log;
+    end if;
+  elsif jsonb_typeof(new.remark_log) = 'array' then
+    select coalesce(jsonb_agg(elem), v_actor_log)
+    into v_actor_log
+    from jsonb_array_elements(new.remark_log) as elem
+    where lower(trim(coalesce(elem ->> 'by', ''))) = v_actor;
+  end if;
+
+  v_old_remark := trim(coalesce(
+    case when v_actor_overrides ? 'remark' then v_actor_overrides ->> 'remark' else old.remark end,
+    ''
+  ));
+  v_new_remark := trim(coalesce(new.remark, ''));
+
+  if new.remark is distinct from old.remark and v_new_remark <> '' and v_new_remark <> v_old_remark then
+    v_actor_log := v_actor_log || jsonb_build_array(
+      jsonb_build_object(
+        'text', v_new_remark,
+        'by', v_actor,
+        'at', v_ts
+      )
+    );
+  end if;
+
+  if new.remark is distinct from old.remark then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{remark}', to_jsonb(coalesce(new.remark, '')), true);
+  end if;
+  if new.done_stage is distinct from old.done_stage then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{done_stage}', to_jsonb(coalesce(new.done_stage, '')), true);
+  end if;
+  if new.todo_stage is distinct from old.todo_stage then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{todo_stage}', to_jsonb(coalesce(new.todo_stage, '')), true);
+  end if;
+  if new.followup_date is distinct from old.followup_date then
+    v_actor_overrides := jsonb_set(
+      v_actor_overrides,
+      '{followup_date}',
+      case when new.followup_date is null then 'null'::jsonb else to_jsonb(new.followup_date::text) end,
+      true
+    );
+  end if;
+  if new.company is distinct from old.company then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{company}', to_jsonb(coalesce(new.company, '')), true);
+  end if;
+  if new.contact is distinct from old.contact then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{contact}', to_jsonb(coalesce(new.contact, '')), true);
+  end if;
+  if new.phone is distinct from old.phone then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{phone}', to_jsonb(coalesce(new.phone, '')), true);
+  end if;
+  if new.email is distinct from old.email then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{email}', to_jsonb(coalesce(new.email, '')), true);
+  end if;
+  if new.other_contact is distinct from old.other_contact then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{other_contact}', to_jsonb(coalesce(new.other_contact, '')), true);
+  end if;
+  if new.client_name is distinct from old.client_name then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{client_name}', to_jsonb(coalesce(new.client_name, '')), true);
+  end if;
+  if new.client_location is distinct from old.client_location then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{client_location}', to_jsonb(coalesce(new.client_location, '')), true);
+  end if;
+  if new.client_address is distinct from old.client_address then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{client_address}', to_jsonb(coalesce(new.client_address, '')), true);
+  end if;
+  if new.project_id is distinct from old.project_id then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{project_id}', to_jsonb(coalesce(new.project_id, '')), true);
+  end if;
+  if new.project_name is distinct from old.project_name then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{project_name}', to_jsonb(coalesce(new.project_name, '')), true);
+  end if;
+  if new.project_location is distinct from old.project_location then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{project_location}', to_jsonb(coalesce(new.project_location, '')), true);
+  end if;
+  if new.project_address is distinct from old.project_address then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{project_address}', to_jsonb(coalesce(new.project_address, '')), true);
+  end if;
+  if new.builder_name is distinct from old.builder_name then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{builder_name}', to_jsonb(coalesce(new.builder_name, '')), true);
+  end if;
+  if new.architect is distinct from old.architect then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{architect}', to_jsonb(coalesce(new.architect, '')), true);
+  end if;
+  if new.ad_door is distinct from old.ad_door then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{ad_door}', to_jsonb(coalesce(new.ad_door, '')), true);
+  end if;
+  if new.lifts is distinct from old.lifts then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{lifts}', to_jsonb(coalesce(new.lifts, '')), true);
+  end if;
+  if new.generators is distinct from old.generators then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{generators}', to_jsonb(coalesce(new.generators, '')), true);
+  end if;
+  if new.tiles is distinct from old.tiles then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{tiles}', to_jsonb(coalesce(new.tiles, '')), true);
+  end if;
+  if new.wooden_flooring is distinct from old.wooden_flooring then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{wooden_flooring}', to_jsonb(coalesce(new.wooden_flooring, '')), true);
+  end if;
+  if new.cloth_dry_rack is distinct from old.cloth_dry_rack then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{cloth_dry_rack}', to_jsonb(coalesce(new.cloth_dry_rack, '')), true);
+  end if;
+  if new.bottom_rate is distinct from old.bottom_rate then
+    v_actor_overrides := jsonb_set(
+      v_actor_overrides,
+      '{bottom_rate}',
+      case when new.bottom_rate is null then 'null'::jsonb else to_jsonb(new.bottom_rate) end,
+      true
+    );
+  end if;
+  if new.fees_accepted is distinct from old.fees_accepted then
+    v_actor_overrides := jsonb_set(
+      v_actor_overrides,
+      '{fees_accepted}',
+      case when new.fees_accepted is null then 'null'::jsonb else to_jsonb(new.fees_accepted) end,
+      true
+    );
+  end if;
+  if new.notes is distinct from old.notes then
+    v_actor_overrides := jsonb_set(v_actor_overrides, '{notes}', to_jsonb(coalesce(new.notes, '')), true);
+  end if;
+
+  v_actor_overrides := jsonb_set(v_actor_overrides, '{remark_log}', v_actor_log, true);
+  v_overrides_map := jsonb_set(v_overrides_map, array[v_actor], v_actor_overrides, true);
+
+  if not v_is_admin then
+    new.company := old.company;
+    new.contact := old.contact;
+    new.phone := old.phone;
+    new.email := old.email;
+    new.other_contact := old.other_contact;
+    new.client_name := old.client_name;
+    new.client_location := old.client_location;
+    new.client_address := old.client_address;
+    new.project_id := old.project_id;
+    new.project_name := old.project_name;
+    new.project_location := old.project_location;
+    new.project_address := old.project_address;
+    new.builder_name := old.builder_name;
+    new.architect := old.architect;
+    new.ad_door := old.ad_door;
+    new.lifts := old.lifts;
+    new.generators := old.generators;
+    new.tiles := old.tiles;
+    new.wooden_flooring := old.wooden_flooring;
+    new.cloth_dry_rack := old.cloth_dry_rack;
+    new.bottom_rate := old.bottom_rate;
+    new.fees_accepted := old.fees_accepted;
+    new.done_stage := old.done_stage;
+    new.todo_stage := old.todo_stage;
+    new.followup_date := old.followup_date;
+    new.remark := old.remark;
+    new.notes := old.notes;
+  end if;
+
+  v_log_map := jsonb_set(v_log_map, array[v_actor], v_actor_log, true);
+  new.remark_log := v_log_map;
+  new.user_overrides := v_overrides_map;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_sync_remark_log_only on public.clients;
+drop trigger if exists trg_sync_isolated_per_login_remarks_and_overrides on public.clients;
+create trigger trg_sync_isolated_per_login_remarks_and_overrides
+  before insert or update on public.clients
+  for each row execute function public.sync_isolated_per_login_remarks_and_overrides();
+
+-- Enforce rate/fees edit quotas and per-login approval tracking while allowing any login to approve
 create or replace function public.guard_client_mutations()
 returns trigger
 language plpgsql
 security definer
 set search_path = public
 as $$
+declare
+  v_actor text := public.current_user_email();
+  v_old_approved_list jsonb;
+  v_approved_list jsonb;
+  v_approvals_map jsonb;
 begin
+  v_old_approved_list := public.safe_jsonb_array(old.approved_by_users);
+  v_approved_list := public.safe_jsonb_array(new.approved_by_users);
+  v_approvals_map := public.safe_jsonb_object(old.user_approvals);
+
   if not public.is_crm_admin() then
-    -- Prevent non-admins from reassigning ownership or altering created_by / approval metadata
     if new.assigned_to is distinct from old.assigned_to
-       or new.assigned_owners is distinct from old.assigned_owners
-       or new.created_by is distinct from old.created_by
-       or new.approved_at is distinct from old.approved_at
-       or new.approved_by is distinct from old.approved_by then
-      raise exception 'Only CRM admin can modify ownership, creator, or approval audit fields';
+       or public.safe_jsonb_array(new.assigned_owners) is distinct from public.safe_jsonb_array(old.assigned_owners)
+       or new.created_by is distinct from old.created_by then
+      raise exception 'Only CRM admin can modify ownership or creator fields';
     end if;
 
-    -- Prevent un-approving an already approved lead
-    if old.approved is true and new.approved is distinct from true then
+    if v_actor <> ''
+       and (v_old_approved_list @> jsonb_build_array(v_actor))
+       and not (v_approved_list @> jsonb_build_array(v_actor)) then
       raise exception 'Approved leads cannot be reverted by non-admin users';
     end if;
 
-    -- Prevent non-admins from increasing their own edit allowances or clearing edit requests unilaterally
+    if new.approved is true then
+      if v_actor <> '' and not (v_approved_list @> jsonb_build_array(v_actor)) then
+        v_approved_list := v_approved_list || jsonb_build_array(v_actor);
+      end if;
+      if v_actor <> '' then
+        v_approvals_map := jsonb_set(
+          v_approvals_map,
+          array[v_actor],
+          jsonb_build_object(
+            'approved', true,
+            'approved_at', to_char(now() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+            'approved_by', v_actor
+          ),
+          true
+        );
+      end if;
+      new.approved_by_users := v_approved_list;
+      new.user_approvals := v_approvals_map;
+      new.approved := true;
+
+      if old.approved_at is null then
+        new.approved_at := coalesce(new.approved_at, now());
+      elsif new.approved_at is distinct from old.approved_at then
+        raise exception 'Only CRM admin can modify approval audit fields';
+      end if;
+
+      if coalesce(trim(old.approved_by), '') = '' then
+        new.approved_by := coalesce(nullif(v_actor, ''), new.approved_by);
+      elsif new.approved_by is distinct from old.approved_by then
+        raise exception 'Only CRM admin can modify approval audit fields';
+      end if;
+    elsif v_approved_list is distinct from v_old_approved_list
+       or new.approved_at is distinct from old.approved_at
+       or new.approved_by is distinct from old.approved_by then
+      raise exception 'Only CRM admin can modify approval audit fields';
+    end if;
+
     if new.bottom_rate_edit_allowance is distinct from old.bottom_rate_edit_allowance then
       raise exception 'Only CRM admin can change bottom_rate_edit_allowance';
     end if;
@@ -343,7 +1058,6 @@ begin
       raise exception 'Only CRM admin can change fees_accepted_edit_allowance';
     end if;
 
-    -- Bottom Rate edit quota check
     if new.bottom_rate is distinct from old.bottom_rate then
       if coalesce(old.bottom_rate_edits_used, 0) >= coalesce(old.bottom_rate_edit_allowance, 1) then
         raise exception 'Bottom Rate edit quota exceeded; request admin reassignment';
@@ -353,7 +1067,6 @@ begin
       end if;
     end if;
 
-    -- Fees Accepted edit quota check
     if new.fees_accepted is distinct from old.fees_accepted then
       if coalesce(old.fees_accepted_edits_used, 0) >= coalesce(old.fees_accepted_edit_allowance, 1) then
         raise exception 'Fees Accepted edit quota exceeded; request admin permission';
@@ -362,6 +1075,38 @@ begin
         raise exception 'fees_accepted_edits_used must increment when fees_accepted changes';
       end if;
     end if;
+
+    if v_actor <> '' and (v_approved_list @> jsonb_build_array(v_actor)) then
+      new.status := 'Approved';
+    else
+      new.status := 'Pending Approval';
+    end if;
+  else
+    if new.approved is true and v_actor <> '' then
+      if not (v_approved_list @> jsonb_build_array(v_actor)) then
+        v_approved_list := v_approved_list || jsonb_build_array(v_actor);
+      end if;
+      v_approvals_map := jsonb_set(
+        v_approvals_map,
+        array[v_actor],
+        jsonb_build_object(
+          'approved', true,
+          'approved_at', to_char(now() at time zone 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+          'approved_by', v_actor
+        ),
+        true
+      );
+      new.approved_by_users := v_approved_list;
+      new.user_approvals := v_approvals_map;
+    end if;
+
+    new.status := public.compute_client_status(
+      new.assigned_to,
+      new.assigned_owners,
+      new.approved_by_users,
+      true,
+      v_actor
+    );
   end if;
 
   return new;
@@ -377,6 +1122,101 @@ drop trigger if exists trg_clients_updated_at on public.clients;
 create trigger trg_clients_updated_at
   before update on public.clients
   for each row execute function public.set_updated_at();
+
+create or replace view public.clients_login_view as
+select
+  c.id,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'company', c.company, public.is_crm_admin()) as company,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'contact', c.contact, public.is_crm_admin()) as contact,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'phone', c.phone, public.is_crm_admin()) as phone,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'email', c.email, public.is_crm_admin()) as email,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'other_contact', c.other_contact, public.is_crm_admin()) as other_contact,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'client_name', c.client_name, public.is_crm_admin()) as client_name,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'client_location', c.client_location, public.is_crm_admin()) as client_location,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'client_address', c.client_address, public.is_crm_admin()) as client_address,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'project_id', c.project_id, public.is_crm_admin()) as project_id,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'project_name', c.project_name, public.is_crm_admin()) as project_name,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'project_location', c.project_location, public.is_crm_admin()) as project_location,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'project_address', c.project_address, public.is_crm_admin()) as project_address,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'builder_name', c.builder_name, public.is_crm_admin()) as builder_name,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'architect', c.architect, public.is_crm_admin()) as architect,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'ad_door', c.ad_door, public.is_crm_admin()) as ad_door,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'lifts', c.lifts, public.is_crm_admin()) as lifts,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'generators', c.generators, public.is_crm_admin()) as generators,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'tiles', c.tiles, public.is_crm_admin()) as tiles,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'wooden_flooring', c.wooden_flooring, public.is_crm_admin()) as wooden_flooring,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'cloth_dry_rack', c.cloth_dry_rack, public.is_crm_admin()) as cloth_dry_rack,
+  case
+    when not public.is_crm_admin() and public.current_user_email() <> ''
+         and public.safe_jsonb_object(public.safe_jsonb_object(c.user_overrides) -> public.current_user_email()) ? 'bottom_rate'
+         and nullif(public.safe_jsonb_object(public.safe_jsonb_object(c.user_overrides) -> public.current_user_email()) ->> 'bottom_rate', '') is not null
+      then (public.safe_jsonb_object(public.safe_jsonb_object(c.user_overrides) -> public.current_user_email()) ->> 'bottom_rate')::numeric(12, 2)
+    else c.bottom_rate
+  end as bottom_rate,
+  c.bottom_rate_edits_used,
+  c.bottom_rate_edit_allowance,
+  c.bottom_rate_edit_requested,
+  case
+    when not public.is_crm_admin() and public.current_user_email() <> ''
+         and public.safe_jsonb_object(public.safe_jsonb_object(c.user_overrides) -> public.current_user_email()) ? 'fees_accepted'
+         and nullif(public.safe_jsonb_object(public.safe_jsonb_object(c.user_overrides) -> public.current_user_email()) ->> 'fees_accepted', '') is not null
+      then (public.safe_jsonb_object(public.safe_jsonb_object(c.user_overrides) -> public.current_user_email()) ->> 'fees_accepted')::numeric(12, 2)
+    else c.fees_accepted
+  end as fees_accepted,
+  c.fees_accepted_edits_used,
+  c.fees_accepted_edit_allowance,
+  c.fees_accepted_edit_requested,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'done_stage', c.done_stage, public.is_crm_admin()) as done_stage,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'todo_stage', c.todo_stage, public.is_crm_admin()) as todo_stage,
+  case
+    when not public.is_crm_admin() and public.current_user_email() <> ''
+         and public.safe_jsonb_object(public.safe_jsonb_object(c.user_overrides) -> public.current_user_email()) ? 'followup_date'
+         and nullif(public.safe_jsonb_object(public.safe_jsonb_object(c.user_overrides) -> public.current_user_email()) ->> 'followup_date', '') is not null
+      then (public.safe_jsonb_object(public.safe_jsonb_object(c.user_overrides) -> public.current_user_email()) ->> 'followup_date')::date
+    else c.followup_date
+  end as followup_date,
+  case
+    when public.is_crm_admin() then coalesce(c.remark, '')
+    when public.current_user_email() <> ''
+         and public.safe_jsonb_object(public.safe_jsonb_object(c.user_overrides) -> public.current_user_email()) ? 'remark'
+      then coalesce(public.safe_jsonb_object(public.safe_jsonb_object(c.user_overrides) -> public.current_user_email()) ->> 'remark', '')
+    else ''
+  end as remark,
+  case
+    when public.is_crm_admin() then public.normalize_per_login_remark_log(c.remark_log, 'admin')
+    when public.current_user_email() <> '' then
+      jsonb_build_object(
+        public.current_user_email(),
+        public.safe_jsonb_array(public.normalize_per_login_remark_log(c.remark_log, public.current_user_email()) -> public.current_user_email())
+      )
+    else '{}'::jsonb
+  end as remark_log,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'notes', c.notes, public.is_crm_admin()) as notes,
+  c.assigned_to,
+  c.assigned_owners,
+  c.created_by,
+  c.user_added_dates,
+  c.copied_from,
+  c.hidden_for,
+  case
+    when public.is_crm_admin() then true
+    when public.current_user_email() <> ''
+         and public.safe_jsonb_array(c.approved_by_users) @> jsonb_build_array(public.current_user_email())
+      then true
+    else false
+  end as approved_for_current_login,
+  public.compute_client_status(
+    c.assigned_to,
+    c.assigned_owners,
+    c.approved_by_users,
+    public.is_crm_admin(),
+    public.current_user_email()
+  ) as login_status,
+  c.created_at,
+  c.updated_at
+from public.clients c;
+
+grant select on table public.clients_login_view to authenticated;
 
 
 -- ============================================================================
@@ -557,14 +1397,15 @@ create policy "clients_select_admin_or_assigned"
   using (
     public.is_crm_admin()
     or (
-      not (hidden_for @> jsonb_build_array(public.current_user_email()))
+      public.current_user_email() <> ''
+      and not (public.safe_jsonb_array(hidden_for) @> jsonb_build_array(public.current_user_email()))
       and (
-        assigned_owners @> jsonb_build_array(public.current_user_email())
-        or lower(coalesce(assigned_to, '')) = public.current_user_email()
+        public.safe_jsonb_array(assigned_owners) @> jsonb_build_array(public.current_user_email())
+        or lower(trim(coalesce(assigned_to, ''))) = public.current_user_email()
         or (
-          jsonb_array_length(coalesce(assigned_owners, '[]'::jsonb)) = 0
-          and coalesce(assigned_to, '') = ''
-          and lower(coalesce(created_by, '')) = public.current_user_email()
+          jsonb_array_length(public.safe_jsonb_array(assigned_owners)) = 0
+          and trim(coalesce(assigned_to, '')) = ''
+          and lower(trim(coalesce(created_by, ''))) = public.current_user_email()
         )
       )
     )
@@ -583,14 +1424,15 @@ create policy "clients_update_admin_or_assigned"
   using (
     public.is_crm_admin()
     or (
-      not (hidden_for @> jsonb_build_array(public.current_user_email()))
+      public.current_user_email() <> ''
+      and not (public.safe_jsonb_array(hidden_for) @> jsonb_build_array(public.current_user_email()))
       and (
-        assigned_owners @> jsonb_build_array(public.current_user_email())
-        or lower(coalesce(assigned_to, '')) = public.current_user_email()
+        public.safe_jsonb_array(assigned_owners) @> jsonb_build_array(public.current_user_email())
+        or lower(trim(coalesce(assigned_to, ''))) = public.current_user_email()
         or (
-          jsonb_array_length(coalesce(assigned_owners, '[]'::jsonb)) = 0
-          and coalesce(assigned_to, '') = ''
-          and lower(coalesce(created_by, '')) = public.current_user_email()
+          jsonb_array_length(public.safe_jsonb_array(assigned_owners)) = 0
+          and trim(coalesce(assigned_to, '')) = ''
+          and lower(trim(coalesce(created_by, ''))) = public.current_user_email()
         )
       )
     )
@@ -598,12 +1440,15 @@ create policy "clients_update_admin_or_assigned"
   with check (
     public.is_crm_admin()
     or (
-      assigned_owners @> jsonb_build_array(public.current_user_email())
-      or lower(coalesce(assigned_to, '')) = public.current_user_email()
-      or (
-        jsonb_array_length(coalesce(assigned_owners, '[]'::jsonb)) = 0
-        and coalesce(assigned_to, '') = ''
-        and lower(coalesce(created_by, '')) = public.current_user_email()
+      public.current_user_email() <> ''
+      and (
+        public.safe_jsonb_array(assigned_owners) @> jsonb_build_array(public.current_user_email())
+        or lower(trim(coalesce(assigned_to, ''))) = public.current_user_email()
+        or (
+          jsonb_array_length(public.safe_jsonb_array(assigned_owners)) = 0
+          and trim(coalesce(assigned_to, '')) = ''
+          and lower(trim(coalesce(created_by, ''))) = public.current_user_email()
+        )
       )
     )
   );
@@ -633,7 +1478,7 @@ drop policy if exists "col_perms_select_own_or_admin" on public.owner_column_per
 create policy "col_perms_select_own_or_admin"
   on public.owner_column_permissions for select
   to authenticated
-  using (lower(owner_email) = public.current_user_email() or public.is_crm_admin());
+  using (lower(trim(coalesce(owner_email, ''))) = public.current_user_email() or public.is_crm_admin());
 
 drop policy if exists "col_perms_admin_insert" on public.owner_column_permissions;
 create policy "col_perms_admin_insert"
