@@ -108,12 +108,40 @@ begin
 end;
 $$;
 
+create or replace function public.is_approved_for_login(
+  p_approved boolean,
+  p_approved_by_users jsonb,
+  p_user_approvals jsonb,
+  p_user_email text
+)
+returns boolean
+language sql
+stable
+as $$
+  select
+    case
+      when coalesce(trim(p_user_email), '') = '' then false
+      when public.safe_jsonb_array(p_approved_by_users) @> jsonb_build_array(lower(trim(p_user_email))) then true
+      when lower(coalesce(public.safe_jsonb_object(p_user_approvals) -> lower(trim(p_user_email)) ->> 'approved', '')) = 'true' then true
+      else false
+    end;
+$$;
+
+create or replace function public.is_unapproved_pre_reveal_col(p_field text)
+returns boolean
+language sql
+immutable
+as $$
+  select lower(trim(coalesce(p_field, ''))) in ('created_at', 'client_name', 'project_name');
+$$;
+
 create or replace function public.resolve_user_text_override(
   p_overrides jsonb,
   p_user_email text,
   p_field text,
   p_fallback text,
-  p_is_admin boolean default false
+  p_is_admin boolean default false,
+  p_is_approved boolean default false
 )
 returns text
 language plpgsql
@@ -122,6 +150,9 @@ as $$
 declare
   v_user_map jsonb;
 begin
+  if not p_is_admin and not p_is_approved and not public.is_unapproved_pre_reveal_col(p_field) then
+    return '';
+  end if;
   if not p_is_admin and coalesce(trim(p_user_email), '') <> '' then
     v_user_map := public.safe_jsonb_object(public.safe_jsonb_object(p_overrides) -> lower(trim(p_user_email)));
     if v_user_map ? p_field then
@@ -146,12 +177,16 @@ revoke all on function public.is_crm_admin() from public, anon;
 revoke all on function public.current_user_email() from public, anon;
 revoke all on function public.safe_jsonb_array(jsonb) from public, anon;
 revoke all on function public.safe_jsonb_object(jsonb) from public, anon;
-revoke all on function public.resolve_user_text_override(jsonb, text, text, text, boolean) from public, anon;
+revoke all on function public.is_approved_for_login(boolean, jsonb, jsonb, text) from public, anon;
+revoke all on function public.is_unapproved_pre_reveal_col(text) from public, anon;
+revoke all on function public.resolve_user_text_override(jsonb, text, text, text, boolean, boolean) from public, anon;
 grant execute on function public.is_crm_admin() to authenticated;
 grant execute on function public.current_user_email() to authenticated;
 grant execute on function public.safe_jsonb_array(jsonb) to authenticated;
 grant execute on function public.safe_jsonb_object(jsonb) to authenticated;
-grant execute on function public.resolve_user_text_override(jsonb, text, text, text, boolean) to authenticated;
+grant execute on function public.is_approved_for_login(boolean, jsonb, jsonb, text) to authenticated;
+grant execute on function public.is_unapproved_pre_reveal_col(text) to authenticated;
+grant execute on function public.resolve_user_text_override(jsonb, text, text, text, boolean, boolean) to authenticated;
 
 
 -- ============================================================================
@@ -1126,27 +1161,28 @@ create trigger trg_clients_updated_at
 create or replace view public.clients_login_view as
 select
   c.id,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'company', c.company, public.is_crm_admin()) as company,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'contact', c.contact, public.is_crm_admin()) as contact,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'phone', c.phone, public.is_crm_admin()) as phone,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'email', c.email, public.is_crm_admin()) as email,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'other_contact', c.other_contact, public.is_crm_admin()) as other_contact,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'client_name', c.client_name, public.is_crm_admin()) as client_name,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'client_location', c.client_location, public.is_crm_admin()) as client_location,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'client_address', c.client_address, public.is_crm_admin()) as client_address,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'project_id', c.project_id, public.is_crm_admin()) as project_id,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'project_name', c.project_name, public.is_crm_admin()) as project_name,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'project_location', c.project_location, public.is_crm_admin()) as project_location,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'project_address', c.project_address, public.is_crm_admin()) as project_address,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'builder_name', c.builder_name, public.is_crm_admin()) as builder_name,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'architect', c.architect, public.is_crm_admin()) as architect,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'ad_door', c.ad_door, public.is_crm_admin()) as ad_door,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'lifts', c.lifts, public.is_crm_admin()) as lifts,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'generators', c.generators, public.is_crm_admin()) as generators,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'tiles', c.tiles, public.is_crm_admin()) as tiles,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'wooden_flooring', c.wooden_flooring, public.is_crm_admin()) as wooden_flooring,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'cloth_dry_rack', c.cloth_dry_rack, public.is_crm_admin()) as cloth_dry_rack,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'company', c.company, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as company,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'contact', c.contact, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as contact,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'phone', c.phone, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as phone,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'email', c.email, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as email,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'other_contact', c.other_contact, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as other_contact,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'client_name', c.client_name, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as client_name,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'client_location', c.client_location, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as client_location,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'client_address', c.client_address, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as client_address,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'project_id', c.project_id, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as project_id,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'project_name', c.project_name, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as project_name,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'project_location', c.project_location, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as project_location,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'project_address', c.project_address, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as project_address,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'builder_name', c.builder_name, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as builder_name,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'architect', c.architect, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as architect,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'ad_door', c.ad_door, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as ad_door,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'lifts', c.lifts, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as lifts,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'generators', c.generators, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as generators,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'tiles', c.tiles, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as tiles,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'wooden_flooring', c.wooden_flooring, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as wooden_flooring,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'cloth_dry_rack', c.cloth_dry_rack, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as cloth_dry_rack,
   case
+    when not public.is_crm_admin() and not public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email()) then null
     when not public.is_crm_admin() and public.current_user_email() <> ''
          and public.safe_jsonb_object(public.safe_jsonb_object(c.user_overrides) -> public.current_user_email()) ? 'bottom_rate'
          and nullif(public.safe_jsonb_object(public.safe_jsonb_object(c.user_overrides) -> public.current_user_email()) ->> 'bottom_rate', '') is not null
@@ -1157,6 +1193,7 @@ select
   c.bottom_rate_edit_allowance,
   c.bottom_rate_edit_requested,
   case
+    when not public.is_crm_admin() and not public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email()) then null
     when not public.is_crm_admin() and public.current_user_email() <> ''
          and public.safe_jsonb_object(public.safe_jsonb_object(c.user_overrides) -> public.current_user_email()) ? 'fees_accepted'
          and nullif(public.safe_jsonb_object(public.safe_jsonb_object(c.user_overrides) -> public.current_user_email()) ->> 'fees_accepted', '') is not null
@@ -1166,9 +1203,10 @@ select
   c.fees_accepted_edits_used,
   c.fees_accepted_edit_allowance,
   c.fees_accepted_edit_requested,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'done_stage', c.done_stage, public.is_crm_admin()) as done_stage,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'todo_stage', c.todo_stage, public.is_crm_admin()) as todo_stage,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'done_stage', c.done_stage, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as done_stage,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'todo_stage', c.todo_stage, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as todo_stage,
   case
+    when not public.is_crm_admin() and not public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email()) then null
     when not public.is_crm_admin() and public.current_user_email() <> ''
          and public.safe_jsonb_object(public.safe_jsonb_object(c.user_overrides) -> public.current_user_email()) ? 'followup_date'
          and nullif(public.safe_jsonb_object(public.safe_jsonb_object(c.user_overrides) -> public.current_user_email()) ->> 'followup_date', '') is not null
@@ -1177,6 +1215,7 @@ select
   end as followup_date,
   case
     when public.is_crm_admin() then coalesce(c.remark, '')
+    when not public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email()) then ''
     when public.current_user_email() <> ''
          and public.safe_jsonb_object(public.safe_jsonb_object(c.user_overrides) -> public.current_user_email()) ? 'remark'
       then coalesce(public.safe_jsonb_object(public.safe_jsonb_object(c.user_overrides) -> public.current_user_email()) ->> 'remark', '')
@@ -1184,6 +1223,7 @@ select
   end as remark,
   case
     when public.is_crm_admin() then public.normalize_per_login_remark_log(c.remark_log, 'admin')
+    when not public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email()) then '{}'::jsonb
     when public.current_user_email() <> '' then
       jsonb_build_object(
         public.current_user_email(),
@@ -1191,7 +1231,7 @@ select
       )
     else '{}'::jsonb
   end as remark_log,
-  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'notes', c.notes, public.is_crm_admin()) as notes,
+  public.resolve_user_text_override(c.user_overrides, public.current_user_email(), 'notes', c.notes, public.is_crm_admin(), public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())) as notes,
   c.assigned_to,
   c.assigned_owners,
   c.created_by,
@@ -1200,8 +1240,7 @@ select
   c.hidden_for,
   case
     when public.is_crm_admin() then true
-    when public.current_user_email() <> ''
-         and public.safe_jsonb_array(c.approved_by_users) @> jsonb_build_array(public.current_user_email())
+    when public.is_approved_for_login(c.approved, c.approved_by_users, c.user_approvals, public.current_user_email())
       then true
     else false
   end as approved_for_current_login,
